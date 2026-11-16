@@ -9,10 +9,13 @@ from app.db.session import SessionLocal
 from app.models.document_chunk import DocumentChunk
 from app.models.extraction_job import ExtractionJob
 from app.models.financial_report import FinancialReport
+from app.services.llm_extraction_service import (
+    extract_financial_items_from_pages,
+)
 from app.services.ocr_service import extract_pdf_pages_with_ocr
 
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 # report_processor.py nằm trong backend/app/services/,
 # nên parents[2] trỏ tới thư mục backend.
@@ -21,6 +24,12 @@ PRIVATE_REPORTS_DIR = BACKEND_DIR / "storage" / "private_reports"
 
 CHUNK_SIZE = 2500
 CHUNK_OVERLAP = 200
+
+# CHỈ DÙNG ĐỂ THỬ với báo cáo Hòa Phát mẫu,
+# trong đó trang 7 là bảng cân đối kế toán.
+# Không dùng cố định trang này cho các báo cáo khác.
+LLM_TEST_PAGE_NUMBERS = [7]
+LLM_TEST_STATEMENT_TYPE = "BALANCE_SHEET"
 
 
 def _resolve_pdf_path(storage_key: str) -> Path:
@@ -82,7 +91,10 @@ def _split_text(
 
 
 def process_pdf_report(report_id: UUID) -> None:
-    """Đọc PDF, OCR các trang scan và lưu văn bản vào DocumentChunk."""
+    """
+    Đọc PDF, OCR các trang, lưu văn bản vào DocumentChunk,
+    rồi thử gọi LLM trên trang kiểm tra đã cấu hình.
+    """
     db = SessionLocal()
 
     try:
@@ -149,6 +161,13 @@ def process_pdf_report(report_id: UUID) -> None:
             db.commit()
             return
 
+        # Tạo bản đồ số trang -> văn bản OCR.
+        # Ví dụ: {7: "Bảng cân đối kế toán ..."}
+        ocr_text_by_page = {
+            int(page_data["page_number"]): str(page_data["text"])
+            for page_data in pages_with_text
+        }
+
         # Xóa các chunk cũ của báo cáo để tránh trùng khi chạy lại job.
         db.execute(
             delete(DocumentChunk).where(
@@ -173,13 +192,52 @@ def process_pdf_report(report_id: UUID) -> None:
                 db.add(chunk)
                 chunk_index += 1
 
+        # Lưu OCR chunks trước khi gọi dịch vụ Gemini.
+        # Như vậy database không giữ transaction trong lúc chờ API bên ngoài.
+        db.commit()
+
+        # Kiểm tra trang thử có OCR text hay không.
+        missing_pages = [
+            page_number
+            for page_number in LLM_TEST_PAGE_NUMBERS
+            if page_number not in ocr_text_by_page
+        ]
+        if missing_pages:
+            raise ValueError(
+                "OCR text is missing for test page(s): "
+                f"{missing_pages}"
+            )
+
+        # Gọi LLM trên trang thử đã chọn.
+        llm_result = extract_financial_items_from_pages(
+            pdf_path=pdf_path,
+            page_numbers=LLM_TEST_PAGE_NUMBERS,
+            ocr_text_by_page=ocr_text_by_page,
+            statement_type=LLM_TEST_STATEMENT_TYPE,
+        )
+
+        # Kết quả đang được ghi vào log để kiểm tra.
+        # Chưa lưu kết quả này vào StatementItem.
+        logger.info(
+            "LLM extraction returned a structured response "
+            "for report_id=%s",
+            report_id,
+        )
+        logger.info(
+            "Temporary LLM test result: %s",
+            llm_result.model_dump_json(indent=2),
+        )
+
         job.status = "COMPLETED"
-        job.error_message = None
+        job.error_message = (
+            "OCR completed. LLM test result is in the application log "
+            "and has not been saved to StatementItem."
+        )
         job.finished_at = datetime.now(timezone.utc)
         db.commit()
 
         logger.info(
-            "PDF text extraction completed: report_id=%s, chunks=%s",
+            "PDF processing completed: report_id=%s, chunks=%s",
             report_id,
             chunk_index,
         )
