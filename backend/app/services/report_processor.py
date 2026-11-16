@@ -9,10 +9,14 @@ from app.db.session import SessionLocal
 from app.models.document_chunk import DocumentChunk
 from app.models.extraction_job import ExtractionJob
 from app.models.financial_report import FinancialReport
+from app.models.statement_item import StatementItem
 from app.services.llm_extraction_service import (
-    extract_financial_items_from_pages,
+    extract_financial_items_from_pdf,
 )
 from app.services.ocr_service import extract_pdf_pages_with_ocr
+from app.services.statement_page_detector import (
+    detect_financial_statement_pages,
+)
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -24,12 +28,6 @@ PRIVATE_REPORTS_DIR = BACKEND_DIR / "storage" / "private_reports"
 
 CHUNK_SIZE = 2500
 CHUNK_OVERLAP = 200
-
-# CHỈ DÙNG ĐỂ THỬ với báo cáo Hòa Phát mẫu,
-# trong đó trang 7 là bảng cân đối kế toán.
-# Không dùng cố định trang này cho các báo cáo khác.
-LLM_TEST_PAGE_NUMBERS = [7]
-LLM_TEST_STATEMENT_TYPE = "BALANCE_SHEET"
 
 
 def _resolve_pdf_path(storage_key: str) -> Path:
@@ -50,7 +48,7 @@ def _resolve_pdf_path(storage_key: str) -> Path:
     if private_candidate.is_file():
         return private_candidate
 
-    # Trả về vị trí dự kiến để lỗi FileNotFoundError chỉ rõ đường dẫn cần tìm.
+    # Trả vị trí dự kiến để lỗi FileNotFoundError chỉ rõ đường dẫn.
     return private_candidate
 
 
@@ -71,7 +69,7 @@ def _split_text(
     while start < text_length:
         end = min(start + chunk_size, text_length)
 
-        # Cố gắng cắt ở cuối dòng để đỡ cắt giữa câu hoặc khoản mục.
+        # Cố gắng cắt ở cuối dòng để hạn chế cắt giữa khoản mục.
         if end < text_length:
             newline_position = cleaned_text.rfind("\n", start, end)
             if newline_position > start:
@@ -91,10 +89,7 @@ def _split_text(
 
 
 def process_pdf_report(report_id: UUID) -> None:
-    """
-    Đọc PDF, OCR các trang, lưu văn bản vào DocumentChunk,
-    rồi thử gọi LLM trên trang kiểm tra đã cấu hình.
-    """
+    """OCR PDF, tìm trang báo cáo, trích xuất khoản mục và lưu để rà soát."""
     db = SessionLocal()
 
     try:
@@ -108,7 +103,6 @@ def process_pdf_report(report_id: UUID) -> None:
             .order_by(ExtractionJob.created_at.desc())
         )
 
-        # Có thể job đã được xử lý hoặc không tồn tại.
         if job is None:
             logger.warning(
                 "No queued extraction job found for report_id=%s",
@@ -142,8 +136,7 @@ def process_pdf_report(report_id: UUID) -> None:
                 f"PDF file was not found at: {pdf_path}"
             )
 
-        # Trang có lớp chữ được đọc bằng pypdf.
-        # Trang scan không có chữ sẽ được render và OCR trong hàm này.
+        # Đọc lớp chữ có sẵn; trang scan sẽ được render và OCR.
         pages = extract_pdf_pages_with_ocr(pdf_path)
 
         pages_with_text = [
@@ -161,14 +154,7 @@ def process_pdf_report(report_id: UUID) -> None:
             db.commit()
             return
 
-        # Tạo bản đồ số trang -> văn bản OCR.
-        # Ví dụ: {7: "Bảng cân đối kế toán ..."}
-        ocr_text_by_page = {
-            int(page_data["page_number"]): str(page_data["text"])
-            for page_data in pages_with_text
-        }
-
-        # Xóa các chunk cũ của báo cáo để tránh trùng khi chạy lại job.
+        # Xóa các chunk cũ để tránh lặp khi OCR lại cùng báo cáo.
         db.execute(
             delete(DocumentChunk).where(
                 DocumentChunk.report_id == report.id
@@ -182,64 +168,102 @@ def process_pdf_report(report_id: UUID) -> None:
             page_text = str(page_data["text"])
 
             for chunk_text in _split_text(page_text):
-                chunk = DocumentChunk(
-                    report_id=report.id,
-                    chunk_index=chunk_index,
-                    page_start=page_number,
-                    page_end=page_number,
-                    content=chunk_text,
+                db.add(
+                    DocumentChunk(
+                        report_id=report.id,
+                        chunk_index=chunk_index,
+                        page_start=page_number,
+                        page_end=page_number,
+                        content=chunk_text,
+                    )
                 )
-                db.add(chunk)
                 chunk_index += 1
 
-        # Lưu OCR chunks trước khi gọi dịch vụ Gemini.
-        # Như vậy database không giữ transaction trong lúc chờ API bên ngoài.
+        # Nhận diện loại báo cáo và gom các trang thuộc cùng một báo cáo.
+        statement_pages = detect_financial_statement_pages(pages_with_text)
+
+        # Gộp nhóm trang thành một danh sách duy nhất, giữ số trang PDF gốc.
+        source_pages = sorted(
+            {
+                page_number
+                for page_numbers in statement_pages.values()
+                for page_number in page_numbers
+            }
+        )
+
+        logger.info(
+            "Financial statement pages detected: "
+            "report_id=%s, pages=%s",
+            report_id,
+            statement_pages,
+        )
+
+        # Lưu OCR trước khi gọi dịch vụ bên ngoài.
         db.commit()
 
-        # Kiểm tra trang thử có OCR text hay không.
-        missing_pages = [
-            page_number
-            for page_number in LLM_TEST_PAGE_NUMBERS
-            if page_number not in ocr_text_by_page
-        ]
-        if missing_pages:
-            raise ValueError(
-                "OCR text is missing for test page(s): "
-                f"{missing_pages}"
+        if not source_pages:
+            job.status = "REVIEW_REQUIRED"
+            job.error_message = (
+                "OCR completed, but financial statement pages "
+                "could not be identified."
+            )
+            job.finished_at = datetime.now(timezone.utc)
+            db.commit()
+            return
+
+        # Hàm này tạo PDF rút gọn từ source_pages rồi gọi Gemini.
+        extraction_result = extract_financial_items_from_pdf(
+            pdf_path,
+            source_pages,
+        )
+
+        # Khi Gemini đã trả kết quả thành công, thay các ứng viên cũ
+        # chưa duyệt của báo cáo bằng kết quả mới.
+        db.execute(
+            delete(StatementItem).where(
+                StatementItem.report_id == report.id,
+                StatementItem.review_status == "PENDING_REVIEW",
+            )
+        )
+
+        for item in extraction_result.items:
+            db.add(
+                StatementItem(
+                    report_id=report.id,
+                    statement_type=item.statement_type,
+                    period_end=item.period_end,
+                    item_code=item.item_code,
+                    normalized_code=item.normalized_code,
+                    raw_label=item.raw_label,
+                    raw_value_text=item.raw_value_text,
+                    value=item.value,
+                    unit=item.unit,
+                    value_status=item.value_status,
+                    source_page=item.source_page,
+                    extraction_confidence=item.confidence,
+                    review_status="PENDING_REVIEW",
+                )
             )
 
-        # Gọi LLM trên trang thử đã chọn.
-        llm_result = extract_financial_items_from_pages(
-            pdf_path=pdf_path,
-            page_numbers=LLM_TEST_PAGE_NUMBERS,
-            ocr_text_by_page=ocr_text_by_page,
-            statement_type=LLM_TEST_STATEMENT_TYPE,
-        )
-
-        # Kết quả đang được ghi vào log để kiểm tra.
-        # Chưa lưu kết quả này vào StatementItem.
-        logger.info(
-            "LLM extraction returned a structured response "
-            "for report_id=%s",
-            report_id,
-        )
-        logger.info(
-            "Temporary LLM test result: %s",
-            llm_result.model_dump_json(indent=2),
-        )
-
-        job.status = "COMPLETED"
-        job.error_message = (
-            "OCR completed. LLM test result is in the application log "
-            "and has not been saved to StatementItem."
-        )
+        job.status = "REVIEW_REQUIRED"
+        job.error_message = None
         job.finished_at = datetime.now(timezone.utc)
         db.commit()
 
+        if extraction_result.warnings:
+            logger.warning(
+                "Financial extraction returned warnings: "
+                "report_id=%s, warning_count=%s",
+                report_id,
+                len(extraction_result.warnings),
+            )
+
         logger.info(
-            "PDF processing completed: report_id=%s, chunks=%s",
+            "Financial extraction completed: "
+            "report_id=%s, chunks=%s, items=%s",
             report_id,
             chunk_index,
+            len(extraction_result.items),
         )
 
     except Exception as exc:
@@ -249,7 +273,7 @@ def process_pdf_report(report_id: UUID) -> None:
             report_id,
         )
 
-        # Ghi trạng thái lỗi sau khi rollback transaction xử lý.
+        # Ghi trạng thái lỗi sau khi rollback transaction hiện tại.
         try:
             failed_job = db.scalar(
                 select(ExtractionJob)

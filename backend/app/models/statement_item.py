@@ -42,6 +42,10 @@ class StatementItem(Base):
             "OR extraction_confidence BETWEEN 0 AND 1",
             name="ck_statement_items_confidence",
         ),
+        CheckConstraint(
+                "review_status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')",
+                name="ck_statement_items_review_status",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -82,4 +86,10 @@ class StatementItem(Base):
     )
     extraction_confidence: Mapped[Decimal | None] = mapped_column(
         Numeric(5, 4), nullable=True
+    )
+    review_status: Mapped[str] = mapped_column(
+    String(20),
+    nullable=False,
+    default="PENDING_REVIEW",
+    server_default="PENDING_REVIEW",
     )

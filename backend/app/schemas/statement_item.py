@@ -20,3 +20,4 @@ class StatementItemResponse(BaseModel):
     extraction_confidence: Decimal | None
 
     model_config = ConfigDict(from_attributes=True)
+    
