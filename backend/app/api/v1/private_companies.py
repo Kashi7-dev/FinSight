@@ -19,7 +19,7 @@ router = APIRouter(
 )
 from app.models.financial_report import FinancialReport
 from app.schemas.financial_report import FinancialReportSummary
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Literal
 
 from fastapi import File, Form, UploadFile
@@ -32,6 +32,13 @@ from app.schemas.financial_report import ReportUploadAccepted
 from fastapi import BackgroundTasks
 from app.services.report_processor import process_pdf_report
 from app.schemas.financial_report import ReportProcessingStatus
+from app.models.statement_item import StatementItem
+from app.schemas.statement_item import (
+    StatementItemCorrection,
+    StatementItemResponse,
+)
+from app.schemas.statement_item import StatementItemReviewDecision
+
 
 @router.post(
     "/",
@@ -353,3 +360,180 @@ def get_my_report_status(
         started_at=job.started_at,
         finished_at=job.finished_at,
     )
+    
+@router.get(
+    "/{company_id}/reports/{report_id}/statement-items",
+    response_model=list[StatementItemResponse],
+)
+def list_my_report_statement_items(
+    company_id: UUID,
+    report_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[StatementItemResponse]:
+    # Trước tiên xác nhận báo cáo thuộc công ty riêng của người dùng.
+    report = db.scalar(
+        select(FinancialReport)
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == FinancialReport.company_profile_id,
+        )
+        .where(
+            FinancialReport.id == report_id,
+            FinancialReport.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+            FinancialReport.uploaded_by_user_id == current_user.id,
+            FinancialReport.origin == "USER_UPLOAD",
+        )
+    )
+
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found",
+        )
+
+    statement = (
+        select(StatementItem)
+        .where(StatementItem.report_id == report.id)
+        .order_by(
+            StatementItem.statement_type,
+            StatementItem.period_end,
+            StatementItem.item_code,
+            StatementItem.source_page,
+        )
+    )
+
+    return list(db.scalars(statement).all())
+
+@router.patch(
+    "/{company_id}/reports/{report_id}/statement-items/{item_id}",
+    response_model=StatementItemResponse,
+)
+def correct_my_report_statement_item(
+    company_id: UUID,
+    report_id: UUID,
+    item_id: UUID,
+    payload: StatementItemCorrection,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StatementItemResponse:
+    item = db.scalar(
+        select(StatementItem)
+        .join(
+            FinancialReport,
+            FinancialReport.id == StatementItem.report_id,
+        )
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == FinancialReport.company_profile_id,
+        )
+        .where(
+            StatementItem.id == item_id,
+            StatementItem.report_id == report_id,
+            FinancialReport.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+            FinancialReport.uploaded_by_user_id == current_user.id,
+            FinancialReport.origin == "USER_UPLOAD",
+        )
+    )
+
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Statement item not found",
+        )
+
+    if item.review_status != "PENDING_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending items can be corrected",
+        )
+
+    corrections = payload.model_dump(exclude_unset=True)
+
+    for field, value in corrections.items():
+        if field in {"raw_label", "unit"}:
+            value = value.strip()
+        setattr(item, field, value)
+
+    db.commit()
+    db.refresh(item)
+
+    return item
+
+@router.post(
+    "/{company_id}/reports/{report_id}/statement-items/{item_id}/review",
+    response_model=StatementItemResponse,
+)
+def review_my_report_statement_item(
+    company_id: UUID,
+    report_id: UUID,
+    item_id: UUID,
+    payload: StatementItemReviewDecision,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StatementItemResponse:
+    item = db.scalar(
+        select(StatementItem)
+        .join(
+            FinancialReport,
+            FinancialReport.id == StatementItem.report_id,
+        )
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == FinancialReport.company_profile_id,
+        )
+        .where(
+            StatementItem.id == item_id,
+            StatementItem.report_id == report_id,
+            FinancialReport.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+            FinancialReport.uploaded_by_user_id == current_user.id,
+            FinancialReport.origin == "USER_UPLOAD",
+        )
+    )
+
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Statement item not found",
+        )
+
+    if item.review_status != "PENDING_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending items can be reviewed",
+        )
+
+    item.review_status = payload.review_status
+    db.flush()
+
+    pending_item_id = db.scalar(
+        select(StatementItem.id)
+        .where(
+            StatementItem.report_id == report_id,
+            StatementItem.review_status == "PENDING_REVIEW",
+        )
+        .limit(1)
+    )
+
+    if pending_item_id is None:
+        latest_job = db.scalar(
+            select(ExtractionJob)
+            .where(ExtractionJob.report_id == report_id)
+            .order_by(ExtractionJob.created_at.desc())
+            .limit(1)
+        )
+
+        if latest_job is not None and latest_job.status == "REVIEW_REQUIRED":
+            latest_job.status = "COMPLETED"
+            latest_job.finished_at = datetime.now(timezone.utc)
+
+    db.commit()
+    db.refresh(item)
+
+    return item
