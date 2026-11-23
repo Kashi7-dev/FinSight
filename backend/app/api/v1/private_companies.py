@@ -38,8 +38,14 @@ from app.schemas.statement_item import (
     StatementItemResponse,
 )
 from app.schemas.statement_item import StatementItemReviewDecision
-
-
+from app.models.metric_result import MetricResult
+from app.schemas.metric import MetricResultResponse
+from app.services.metric_run_service import (
+    calculate_and_save_report_metrics,
+)
+from app.models.metric_run import MetricRun
+from app.models.metric_input import MetricInput
+from app.schemas.metric import MetricInputResponse, MetricResultResponse
 @router.post(
     "/",
     response_model=CompanySummary,
@@ -537,3 +543,168 @@ def review_my_report_statement_item(
     db.refresh(item)
 
     return item
+@router.post(
+    "/{company_id}/reports/{report_id}/metrics",
+    response_model=list[MetricResultResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+def calculate_my_report_metrics(
+    company_id: UUID,
+    report_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[MetricResultResponse]:
+    report = db.scalar(
+        select(FinancialReport)
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == FinancialReport.company_profile_id,
+        )
+        .where(
+            FinancialReport.id == report_id,
+            FinancialReport.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+            FinancialReport.uploaded_by_user_id == current_user.id,
+            FinancialReport.origin == "USER_UPLOAD",
+        )
+    )
+
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found",
+        )
+
+    try:
+        run = calculate_and_save_report_metrics(db, report)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    results = db.scalars(
+        select(MetricResult)
+        .where(MetricResult.metric_run_id == run.id)
+        .order_by(MetricResult.metric_code)
+    ).all()
+
+    return list(results)
+@router.get(
+    "/{company_id}/metric-runs/{metric_run_id}/results",
+    response_model=list[MetricResultResponse],
+)
+def get_my_metric_run_results(
+    company_id: UUID,
+    metric_run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[MetricResultResponse]:
+    run = db.scalar(
+        select(MetricRun)
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == MetricRun.company_profile_id,
+        )
+        .where(
+            MetricRun.id == metric_run_id,
+            MetricRun.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+        )
+    )
+
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Metric run not found",
+        )
+
+    if run.status != "COMPLETED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Metric run is not completed",
+        )
+
+    results = db.scalars(
+        select(MetricResult)
+        .where(MetricResult.metric_run_id == run.id)
+        .order_by(MetricResult.metric_code)
+    ).all()
+
+    return list(results)
+@router.get(
+    "/{company_id}/metric-runs/{metric_run_id}"
+    "/results/{metric_result_id}/inputs",
+    response_model=list[MetricInputResponse],
+)
+def get_my_metric_result_inputs(
+    company_id: UUID,
+    metric_run_id: UUID,
+    metric_result_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[MetricInputResponse]:
+    run = db.scalar(
+        select(MetricRun)
+        .join(
+            CompanyProfile,
+            CompanyProfile.id == MetricRun.company_profile_id,
+        )
+        .where(
+            MetricRun.id == metric_run_id,
+            MetricRun.company_profile_id == company_id,
+            CompanyProfile.owner_user_id == current_user.id,
+            CompanyProfile.scope == "PRIVATE",
+        )
+    )
+
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Metric run not found",
+        )
+
+    result = db.scalar(
+        select(MetricResult).where(
+            MetricResult.id == metric_result_id,
+            MetricResult.metric_run_id == run.id,
+        )
+    )
+
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Metric result not found",
+        )
+
+    rows = db.execute(
+        select(MetricInput, StatementItem)
+        .join(
+            StatementItem,
+            StatementItem.id == MetricInput.statement_item_id,
+        )
+        .where(MetricInput.metric_result_id == result.id)
+        .order_by(MetricInput.display_order)
+    ).all()
+
+    return [
+        MetricInputResponse(
+            id=metric_input.id,
+            metric_result_id=metric_input.metric_result_id,
+            statement_item_id=item.id,
+            input_role=metric_input.input_role,
+            display_order=metric_input.display_order,
+            normalized_code=item.normalized_code,
+            raw_label=item.raw_label,
+            raw_value_text=item.raw_value_text,
+            value=item.value,
+            unit=item.unit,
+            value_status=item.value_status,
+            statement_type=item.statement_type,
+            period_end=item.period_end,
+            source_page=item.source_page,
+        )
+        for metric_input, item in rows
+    ]

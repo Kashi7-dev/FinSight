@@ -3,10 +3,23 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
-from typing import Literal
-
 from pydantic import BaseModel, ConfigDict, model_validator
+
+
+MetricInputCode = Literal[
+    "CURRENT_ASSETS",
+    "CURRENT_LIABILITIES",
+    "CASH_EQUIVALENTS",
+    "SHORT_TERM_INVESTMENTS",
+    "SHORT_TERM_RECEIVABLES",
+    "GROSS_PROFIT",
+    "NET_REVENUE",
+    "CONSOLIDATED_NET_INCOME",
+    "TOTAL_LIABILITIES",
+    "TOTAL_ASSETS",
+    "TOTAL_EQUITY",
+]
+
 
 class StatementItemResponse(BaseModel):
     id: UUID
@@ -38,9 +51,11 @@ class StatementItemResponse(BaseModel):
     ]
 
     model_config = ConfigDict(from_attributes=True)
-    
+
+
 class StatementItemCorrection(BaseModel):
     raw_label: str | None = None
+    normalized_code: MetricInputCode | None = None
     raw_value_text: str | None = None
     value: Decimal | None = None
     unit: str | None = None

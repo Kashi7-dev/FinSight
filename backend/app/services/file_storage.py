@@ -10,6 +10,12 @@ STORAGE_DIR = (
     / "private_reports"
 )
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+SHARED_STORAGE_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "storage"
+    / "shared_reports"
+)
+SHARED_STORAGE_KEY_PREFIX = "storage/shared_reports"
 
 
 async def save_private_pdf(
@@ -67,3 +73,36 @@ def get_private_pdf_path(storage_key: str) -> Path:
 def delete_private_pdf(storage_key: str) -> None:
     path = get_private_pdf_path(storage_key)
     path.unlink(missing_ok=True)
+def save_shared_pdf(
+    content: bytes,
+    original_filename: str,
+) -> tuple[str, str]:
+    safe_filename = Path(
+        (original_filename or "report.pdf").replace("\\", "/")
+    ).name
+
+    if Path(safe_filename).suffix.lower() != ".pdf":
+        raise ValueError("Only PDF files are supported")
+
+    if not content:
+        raise ValueError("PDF file is empty")
+
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ValueError("PDF file exceeds the 20 MB limit")
+
+    if b"%PDF-" not in content[:1024]:
+        raise ValueError("The downloaded file is not a valid PDF")
+
+    SHARED_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+    stored_filename = f"{uuid4()}.pdf"
+    destination = SHARED_STORAGE_DIR / stored_filename
+
+    try:
+        destination.write_bytes(content)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+    storage_key = f"{SHARED_STORAGE_KEY_PREFIX}/{stored_filename}"
+    return storage_key, safe_filename[:255]

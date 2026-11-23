@@ -17,6 +17,9 @@ from app.services.ocr_service import extract_pdf_pages_with_ocr
 from app.services.statement_page_detector import (
     detect_financial_statement_pages,
 )
+from app.services.statement_item_normalizer import (
+    normalize_financial_item_code,
+)
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -233,7 +236,7 @@ def process_pdf_report(report_id: UUID) -> None:
                     statement_type=item.statement_type,
                     period_end=item.period_end,
                     item_code=item.item_code,
-                    normalized_code=item.normalized_code,
+                    normalized_code=normalize_financial_item_code(item.raw_label),
                     raw_label=item.raw_label,
                     raw_value_text=item.raw_value_text,
                     value=item.value,
