@@ -2,10 +2,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
-
+import tempfile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-
 from app.models.company_profile import CompanyProfile
 from app.models.data_quality_issue import DataQualityIssue
 from app.models.data_source import DataSource
@@ -19,6 +18,10 @@ from app.services.data_source_adapter import (
 from app.services.file_storage import (
     SHARED_STORAGE_DIR,
     save_shared_pdf,
+)
+from app.services.pdf_quality_service import (
+    PdfQualityResult,
+    inspect_financial_pdf,
 )
 
 
@@ -76,7 +79,55 @@ def _add_quality_issue(
             status="OPEN",
         )
     )
+def _inspect_fetched_pdf(
+    fetched: FetchedFinancialReport,
+    company: CompanyProfile,
+) -> PdfQualityResult:
+    with tempfile.NamedTemporaryFile(
+        suffix=".pdf",
+        delete=False,
+    ) as temp_file:
+        temp_path = Path(temp_file.name)
+        temp_file.write(fetched.content)
 
+    period_end = fetched.period_end
+    period_markers = (
+        period_end.strftime("%d/%m/%Y"),
+        period_end.strftime("%d-%m-%Y"),
+        period_end.strftime("%Y-%m-%d"),
+        (
+            f"{period_end.day} thang "
+            f"{period_end.month} nam {period_end.year}"
+        ),
+        (
+            f"{period_end.day} thang "
+            f"{period_end.month:02d} nam {period_end.year}"
+        ),
+    )
+
+    try:
+        if fetched.fiscal_quarter is not None:
+            roman_quarters = {1: "I", 2: "II", 3: "III", 4: "IV"}
+            quarter = fetched.fiscal_quarter
+            period_markers += (
+                f"Quý {quarter} năm {fetched.fiscal_year}",
+                f"Quý {roman_quarters[quarter]} năm {fetched.fiscal_year}",
+            )
+        elif fetched.report_type == "ANNUAL":
+            period_markers += (f"Năm {fetched.fiscal_year}",)
+        elif fetched.report_type == "INTERIM":
+            period_markers += (
+                f"6 tháng năm {fetched.fiscal_year}",
+                f"Bán niên năm {fetched.fiscal_year}",
+            )
+
+        return inspect_financial_pdf(
+            temp_path,
+            company_markers=(company.name.strip(),),
+            period_markers=period_markers,
+        )
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 def sync_company_reports(
     db: Session,
@@ -112,6 +163,7 @@ def sync_company_reports(
     fetched_count = 0
     saved_storage_keys: list[str] = []
     created_report_ids: list[UUID] = []
+    duplicate_count = 0
 
     try:
         fetched_reports = adapter.fetch_reports(
@@ -139,6 +191,7 @@ def sync_company_reports(
                 )
 
                 if duplicate_id is not None:
+                    duplicate_count += 1
                     run.records_rejected += 1
                     _add_quality_issue(
                         db,
@@ -147,6 +200,24 @@ def sync_company_reports(
                         severity="LOW",
                         description=(
                             f"Report already exists at {fetched.source_url}"
+                        ),
+                    )
+                    continue
+                quality = _inspect_fetched_pdf(fetched, company)
+
+                if not quality.accepted:
+                    run.records_rejected += 1
+                    _add_quality_issue(
+                        db,
+                        sync_run_id=run_id,
+                        issue_code="PDF_QUALITY_GATE_FAILED",
+                        severity="HIGH",
+                        description=(
+                            f"PDF không đạt kiểm định. "
+                            f"Mode={quality.extraction_mode}; "
+                            f"pages={quality.page_count}; "
+                            f"readable_pages={quality.readable_pages}. "
+                            f"Issues: {'; '.join(quality.issues)}"
                         ),
                     )
                     continue
@@ -198,7 +269,7 @@ def sync_company_reports(
                     description=str(exc),
                 )
 
-        if run.records_rejected:
+        if run.records_rejected > duplicate_count:
             run.status = (
                 "PARTIAL"
                 if run.records_accepted

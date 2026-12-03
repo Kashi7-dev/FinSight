@@ -19,6 +19,9 @@ class ChatSession(Base):
     company_profile_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("company_profiles.id"), nullable=False
     )
+    report_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("financial_reports.id", name="fk_chat_sessions_report_id"), nullable=True
+    )
     title: Mapped[str | None] = mapped_column(
         String(255), nullable=True
     )

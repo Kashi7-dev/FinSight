@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    JSON,
     String,
     Text,
     Uuid,
@@ -62,6 +63,7 @@ class ForecastRun(Base):
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="RUNNING"
     )
+    training_snapshot: Mapped[dict | None] = mapped_column(JSON)
     warning: Mapped[str | None] = mapped_column(
         Text, nullable=True
     )

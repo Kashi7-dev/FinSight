@@ -45,6 +45,8 @@ class CompanyProfile(Base):
         nullable=True,
     )
 
+    country_code: Mapped[str | None] = mapped_column(String(2))
+    industry: Mapped[str | None] = mapped_column(String(100))
     scope: Mapped[str] = mapped_column(
         String(10),
         nullable=False,

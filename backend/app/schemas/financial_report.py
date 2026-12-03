@@ -15,6 +15,8 @@ class FinancialReportSummary(BaseModel):
     currency: str
     status: str
     created_at: datetime
+    has_pdf: bool = False
+    original_filename: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
     
@@ -30,13 +32,15 @@ class FinancialReportDetail(BaseModel):
     currency: str
     status: str
     created_at: datetime
+    has_pdf: bool = False
+    original_filename: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
     
 class ReportUploadAccepted(BaseModel):
     report_id: UUID
     extraction_job_id: UUID
-    job_status: Literal["QUEUED"]
+    job_status: Literal["QUEUED", "REVIEW_REQUIRED"]
     message: str
     
 class ReportProcessingStatus(BaseModel):

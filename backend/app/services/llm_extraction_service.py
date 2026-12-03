@@ -1,12 +1,68 @@
 import base64
 import os
+import re
 from io import BytesIO
 from pathlib import Path
-import re
+
+import httpx
 from google import genai
+from google.genai import types
+from google.genai._interactions import APIConnectionError, APIStatusError, APITimeoutError
+from google.genai.errors import APIError, ContinuationInterruptedError
+from pydantic import ValidationError
 from pypdf import PdfReader, PdfWriter
 
 from app.schemas.llm_extraction import FinancialExtractionResult
+from app.services.gemini_quota import quota_guidance
+
+
+GEMINI_REQUEST_TIMEOUT_SECONDS = 120.0
+
+
+class GeminiExtractionError(RuntimeError):
+    """An extraction error safe to display in the report's status."""
+
+    def __init__(self, message: str, *, status_code: int | None = None, retry_after: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _gemini_api_error(code: int, detail: str = "") -> GeminiExtractionError:
+    if code == 429:
+        message = "Gemini đang giới hạn lượt gọi hoặc hạn mức sử dụng. Hãy kiểm tra Rate Limits trong Google AI Studio."
+    elif code in (401, 403) or (code == 400 and "api key" in detail.lower()):
+        message = "Gemini từ chối xác thực hoặc quyền truy cập. Hãy kiểm tra cấu hình API key."
+    elif code == 402:
+        message = "Gemini báo hết số dư thanh toán. Hãy kiểm tra Billing trong Google AI Studio."
+    elif code == 404:
+        message = "Gemini không tìm thấy mô hình đang cấu hình. Hãy kiểm tra GEMINI_MODEL."
+    elif code in (408, 504):
+        message = "Gemini phản hồi quá chậm. Hãy thử trích xuất lại sau."
+    elif code >= 500:
+        message = "Dịch vụ Gemini tạm thời gặp lỗi. Hãy thử trích xuất lại sau."
+    else:
+        message = "Gemini từ chối yêu cầu trích xuất. Hãy kiểm tra định dạng tài liệu và cấu hình mô hình."
+    return GeminiExtractionError(f"{message} (HTTP {code})", status_code=code)
+
+
+def _gemini_request_error(exc: BaseException | None) -> GeminiExtractionError:
+    if (isinstance(exc, APIError) and exc.code == 429) or (
+        isinstance(exc, APIStatusError) and exc.status_code == 429
+    ):
+        payload = exc.details if isinstance(exc, APIError) else exc.body
+        message, delay = quota_guidance(payload, getattr(exc.response, "headers", None))
+        return GeminiExtractionError(f"{message} (HTTP 429)", status_code=429, retry_after=delay)
+    if isinstance(exc, APIError):
+        return _gemini_api_error(exc.code, exc.message or "")
+    if isinstance(exc, APIStatusError):
+        return _gemini_api_error(exc.status_code, str(exc))
+    if isinstance(exc, (APITimeoutError, httpx.TimeoutException, TimeoutError)):
+        return GeminiExtractionError("Hết thời gian chờ Gemini phản hồi. Hãy thử trích xuất lại sau.")
+    if isinstance(exc, (APIConnectionError, httpx.TransportError)):
+        return GeminiExtractionError("Không kết nối được với Gemini. Hãy kiểm tra kết nối mạng của worker.")
+    return GeminiExtractionError("Gemini chưa trả về đầy đủ dữ liệu trích xuất. Hãy thử lại sau.")
+
 
 _CONTINUATION_NOTE = re.compile(
     r"\s*\(\s*mang\s+(?:sang\s+trang\s+sau|từ\s+trang\s+trước\s+sang)\s*\)",
@@ -77,9 +133,13 @@ def _deduplicate_continuation_items(items):
         removed_count += 1
 
     return kept_items, removed_count
+
+
 def extract_financial_items_from_pdf(
     pdf_path: str | Path,
     source_pages: list[int],
+    *,
+    expected_statement_type: str | None = None,
 ) -> FinancialExtractionResult:
     """
     Chỉ gửi các trang báo cáo tài chính được chọn cho Gemini.
@@ -95,7 +155,7 @@ def extract_financial_items_from_pdf(
 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
+        raise GeminiExtractionError("Chưa cấu hình GEMINI_API_KEY cho worker FinSight.", status_code=401)
 
     model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
@@ -128,6 +188,20 @@ def extract_financial_items_from_pdf(
         for index, source_page in enumerate(selected_pages, start=1)
     )
 
+    statement_names = {
+        "BALANCE_SHEET": "balance sheet",
+        "INCOME_STATEMENT": "income statement",
+        "CASH_FLOW": "cash flow statement",
+    }
+    if expected_statement_type is not None and expected_statement_type not in statement_names:
+        raise ValueError(f"Unsupported statement type: {expected_statement_type}")
+    statement_scope = (
+        f"Extract only the {statement_names[expected_statement_type]} "
+        f"({expected_statement_type}) from these pages. Ignore items from other statements."
+        if expected_statement_type
+        else "Extract the primary balance sheet, income statement, and cash flow statement."
+    )
+
     prompt = f"""
 You are extracting financial statement line items from a Vietnamese
 non-financial company's consolidated financial report.
@@ -136,19 +210,19 @@ The attached PDF contains selected pages from the original report.
 Use this page mapping when filling source_page:
 {page_mapping}
 
-Extract only the primary financial statements:
-1. Balance sheet: BALANCE_SHEET
-2. Income statement: INCOME_STATEMENT
-3. Cash flow statement: CASH_FLOW
-
+{statement_scope}
 Do not extract auditor opinions, management discussion, or note disclosures.
 
 For each reported line item and each reporting-period column:
-- Keep the original item label in raw_label.
+- Keep the original item label in raw_label and the printed account code in item_code.
+- Keep subtotal rows and detail rows separate, even when labels repeat; for example,
+  account code 140 is the inventory subtotal and 141 is its detail.
 - Keep the printed amount exactly as shown in raw_value_text.
 - Convert the amount to a numeric value without thousands separators.
 - For amounts in parentheses, return a negative numeric value.
 - Preserve the reported unit and currency.
+- Set period_end from the date printed above that value's column; do not substitute
+  the report's period_start or assign one column's date to another column.
 - Return the correct statement_type.
 - Return the original physical PDF page number in source_page,
   using the page mapping above.
@@ -159,34 +233,51 @@ If a value or period cannot be read reliably, follow the output schema's
 missing-value rules and add a warning.
 """
 
-    client = genai.Client(api_key=api_key)
-
-    response = client.interactions.create(
-        model=model_name,
-        input=[
-            {
-                "type": "document",
-                "data": pdf_base64,
-                "mime_type": "application/pdf",
-            },
-            {
-                "type": "text",
-                "text": prompt,
-            },
-        ],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": FinancialExtractionResult.model_json_schema(),
-        },
-    )
+    try:
+        with genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=int(GEMINI_REQUEST_TIMEOUT_SECONDS * 1000),
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        ) as client:
+            response = client.interactions.create(
+                model=model_name,
+                input=[
+                    {"type": "document", "data": pdf_base64, "mime_type": "application/pdf"},
+                    {"type": "text", "text": prompt},
+                ],
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": FinancialExtractionResult.model_json_schema(),
+                },
+                store=False,
+                timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
+            )
+    except ContinuationInterruptedError as exc:
+        # The SDK wraps timeout/status failures after a partial model response.
+        raise _gemini_request_error(exc.__cause__) from None
+    except (APIError, APIStatusError, APIConnectionError, httpx.TransportError, TimeoutError) as exc:
+        raise _gemini_request_error(exc) from None
 
     if not response.output_text:
-        raise RuntimeError("Gemini returned an empty extraction response.")
+        raise GeminiExtractionError("Gemini trả về kết quả trích xuất trống.")
 
-    result = FinancialExtractionResult.model_validate_json(
-    response.output_text
-)
+    try:
+        result = FinancialExtractionResult.model_validate_json(response.output_text)
+    except ValidationError:
+        raise GeminiExtractionError("Gemini trả về dữ liệu trích xuất sai định dạng.") from None
+
+    if any(
+        item.source_page not in selected_pages
+        or (expected_statement_type is not None and item.statement_type != expected_statement_type)
+        or len(item.item_code or "") > 100
+        or len(item.raw_value_text or "") > 100
+        or (item.value is not None and (abs(item.value) >= 10 ** 18 or item.value.normalize().as_tuple().exponent < -6))
+        for item in result.items
+    ):
+        raise GeminiExtractionError("Gemini trả về khoản mục có trang, loại bảng hoặc giá trị không hợp lệ.")
 
     items, removed_count = _deduplicate_continuation_items(result.items)
 

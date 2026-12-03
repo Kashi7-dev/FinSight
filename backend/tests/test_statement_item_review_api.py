@@ -281,6 +281,82 @@ def test_job_completes_after_last_item_is_reviewed(review_api):
         )
         assert job.status == "COMPLETED"
         assert job.finished_at is not None
+
+
+def test_delete_all_pending_statement_items_marks_report_retryable(review_api):
+    client, ids, TestSession = review_api
+
+    response = client.delete(
+        f"/api/v1/my/companies/{ids['company_id']}"
+        f"/reports/{ids['report_id']}/statement-items"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"deleted_count": 2}
+    assert client.get(
+        f"/api/v1/my/companies/{ids['company_id']}"
+        f"/reports/{ids['report_id']}/statement-items"
+    ).json() == []
+
+    with TestSession() as db:
+        report = db.get(FinancialReport, ids["report_id"])
+        job = db.scalar(
+            select(ExtractionJob).where(ExtractionJob.report_id == ids["report_id"])
+        )
+        assert report.status == "FAILED"
+        assert job.status == "FAILED"
+        assert "cleared" in job.error_message
+
+    retry = client.post(
+        f"/api/v1/my/companies/{ids['company_id']}"
+        f"/reports/{ids['report_id']}/retry"
+    )
+    assert retry.status_code == 202
+    assert retry.json()["job_status"] == "QUEUED"
+
+    with TestSession() as db:
+        report = db.get(FinancialReport, ids["report_id"])
+        jobs = list(db.scalars(
+            select(ExtractionJob)
+            .where(ExtractionJob.report_id == ids["report_id"])
+            .order_by(ExtractionJob.attempt_number)
+        ).all())
+        assert report.status == "UPLOADED"
+        assert [job.status for job in jobs] == ["FAILED", "QUEUED"]
+
+
+def test_delete_all_statement_items_rejects_mixed_review_status(review_api):
+    client, ids, TestSession = review_api
+    with TestSession() as db:
+        item = db.get(StatementItem, ids["item_id"])
+        item.review_status = "APPROVED"
+        db.commit()
+
+    response = client.delete(
+        f"/api/v1/my/companies/{ids['company_id']}"
+        f"/reports/{ids['report_id']}/statement-items"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"].startswith("Clear is allowed only")
+
+
+def test_empty_review_required_report_can_be_retried(review_api):
+    client, ids, TestSession = review_api
+    with TestSession() as db:
+        for item_id in (ids["item_id"], ids["second_item_id"]):
+            db.delete(db.get(StatementItem, item_id))
+        report = db.get(FinancialReport, ids["report_id"])
+        report.status = "REVIEW_REQUIRED"
+        db.commit()
+
+    response = client.post(
+        f"/api/v1/my/companies/{ids['company_id']}"
+        f"/reports/{ids['report_id']}/retry"
+    )
+
+    assert response.status_code == 202
+    assert response.json()["job_status"] == "QUEUED"
         
 def test_correction_sets_normalized_code_and_keeps_item_pending(review_api):
     client, ids, _ = review_api
@@ -382,8 +458,8 @@ def test_metric_run_service_saves_results_and_inputs(review_api):
         }
 
         assert run.status == "COMPLETED"
-        assert len(results) == 8
-        assert len(inputs) == 20
+        assert len(results) == 15
+        assert len(inputs) == 26
 
         assert result_by_code["CURRENT_RATIO"].value == Decimal("2")
         assert result_by_code["QUICK_RATIO"].value == Decimal("0.5")
@@ -400,7 +476,7 @@ def test_metric_run_service_saves_results_and_inputs(review_api):
             - (Decimal("20") / Decimal("90") * Decimal("100"))
         ) < Decimal("0.000001")
         
-def test_calculate_metrics_endpoint_returns_eight_results(review_api):
+def test_calculate_metrics_endpoint_returns_fifteen_results(review_api):
     client, ids, _ = review_api
 
     response = client.post(
@@ -411,10 +487,17 @@ def test_calculate_metrics_endpoint_returns_eight_results(review_api):
     assert response.status_code == 201
 
     body = response.json()
-    assert len(body) == 8
+    assert len(body) == 15
 
     metric_codes = {item["metric_code"] for item in body}
     assert metric_codes == {
+        "REVENUE_GROWTH",
+        "NET_INCOME_GROWTH",
+        "OPERATING_MARGIN",
+        "INTEREST_COVERAGE",
+        "ASSET_TURNOVER",
+        "OPERATING_CASH_FLOW",
+        "FREE_CASH_FLOW",
         "CURRENT_RATIO",
         "QUICK_RATIO",
         "GROSS_PROFIT_MARGIN",
@@ -462,7 +545,7 @@ def test_get_metric_run_results_returns_saved_results(review_api):
     assert get_response.status_code == 200
 
     results = get_response.json()
-    assert len(results) == 8
+    assert len(results) == 15
     assert {item["metric_run_id"] for item in results} == {run_id}
     assert all(
         item["result_status"] == "INSUFFICIENT_DATA"

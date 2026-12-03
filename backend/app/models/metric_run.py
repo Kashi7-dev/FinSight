@@ -37,6 +37,7 @@ class MetricRun(Base):
     company_profile_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("company_profiles.id"), nullable=False
     )
+    report_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("financial_reports.id"))
     period_start: Mapped[date | None] = mapped_column(
         Date, nullable=True
     )

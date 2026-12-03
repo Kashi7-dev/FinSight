@@ -10,6 +10,7 @@ STORAGE_DIR = (
     / "private_reports"
 )
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_SHARED_PDF_BYTES = 50 * 1024 * 1024
 SHARED_STORAGE_DIR = (
     Path(__file__).resolve().parents[2]
     / "storage"
@@ -87,8 +88,8 @@ def save_shared_pdf(
     if not content:
         raise ValueError("PDF file is empty")
 
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise ValueError("PDF file exceeds the 20 MB limit")
+    if len(content) > MAX_SHARED_PDF_BYTES:
+        raise ValueError("Downloaded PDF exceeds the 50 MB shared-report limit")
 
     if b"%PDF-" not in content[:1024]:
         raise ValueError("The downloaded file is not a valid PDF")

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from app.models.extraction_job import ExtractionJob
 from app.models.financial_report import FinancialReport
 from app.models.sync_run import SyncRun
 from app.services import data_sync_service, file_storage
+from app.services.pdf_quality_service import PdfQualityResult
 from app.services.data_source_adapter import FetchedFinancialReport
 
 
@@ -44,9 +46,35 @@ def sync_context(tmp_path, monkeypatch):
     )
     db = TestingSession()
 
-    # Chuyển file thử nghiệm vào thư mục tạm pytest.
+    # Lưu PDF thử nghiệm trong thư mục riêng do pytest tạo.
     monkeypatch.setattr(file_storage, "SHARED_STORAGE_DIR", tmp_path)
     monkeypatch.setattr(data_sync_service, "SHARED_STORAGE_DIR", tmp_path)
+
+    # Giả lập bộ kiểm định cấp thấp để không chạy PDFium/Tesseract
+    # trong các test luồng đồng bộ.
+    def fake_inspect_financial_pdf(
+        pdf_path,
+        *,
+        company_markers,
+        period_markers,
+        require_consolidated=True,
+    ):
+        return PdfQualityResult(
+            accepted=True,
+            extraction_mode="TEXT",
+            page_count=4,
+            native_text_pages=4,
+            ocr_pages=0,
+            readable_pages=4,
+            issues=[],
+            extracted_text="fake financial report text",
+        )
+
+    monkeypatch.setattr(
+        data_sync_service,
+        "inspect_financial_pdf",
+        fake_inspect_financial_pdf,
+    )
 
     company = CompanyProfile(
         name="FinSight Test Company",
@@ -96,9 +124,7 @@ def make_report(
     )
 
 
-def test_sync_saves_external_report_and_queues_extraction(
-    sync_context,
-):
+def test_sync_saves_external_report_and_queues_extraction(sync_context):
     db, company, source, storage_dir = sync_context
     adapter = FakeFinancialDataSourceAdapter([make_report()])
 
@@ -223,10 +249,9 @@ def test_sync_marks_run_partial_when_some_reports_are_rejected(
     assert len(list(storage_dir.iterdir())) == 1
 
 
-def test_sync_rejects_duplicate_source_url(sync_context):
+def test_sync_skips_duplicate_source_url_without_failing(sync_context):
     db, company, source, storage_dir = sync_context
-    report_data = make_report()
-    adapter = FakeFinancialDataSourceAdapter([report_data])
+    adapter = FakeFinancialDataSourceAdapter([make_report()])
 
     first_outcome = data_sync_service.sync_company_reports(
         db,
@@ -247,7 +272,7 @@ def test_sync_rejects_duplicate_source_url(sync_context):
     assert len(first_outcome.report_ids) == 1
 
     # Lượt hai không tạo thêm report vì URL nguồn đã tồn tại.
-    assert second_outcome.status == "FAILED"
+    assert second_outcome.status == "COMPLETED"
     assert second_outcome.report_ids == ()
 
     reports = db.scalars(select(FinancialReport)).all()
@@ -267,3 +292,141 @@ def test_sync_rejects_duplicate_source_url(sync_context):
 
     # Không lưu thêm một bản PDF cho URL trùng.
     assert len(list(storage_dir.iterdir())) == 1
+
+
+def test_sync_rejects_pdf_that_fails_quality_gate(
+    sync_context,
+    monkeypatch,
+):
+    db, company, source, storage_dir = sync_context
+    adapter = FakeFinancialDataSourceAdapter([make_report()])
+
+    def rejected_quality_result(fetched, company):
+        return PdfQualityResult(
+            accepted=False,
+            extraction_mode="OCR",
+            page_count=4,
+            native_text_pages=0,
+            ocr_pages=4,
+            readable_pages=2,
+            issues=["Không tìm thấy báo cáo lưu chuyển tiền tệ."],
+            extracted_text="",
+        )
+
+    monkeypatch.setattr(
+        data_sync_service,
+        "_inspect_fetched_pdf",
+        rejected_quality_result,
+    )
+
+    outcome = data_sync_service.sync_company_reports(
+        db,
+        company=company,
+        source=source,
+        adapter=adapter,
+        fiscal_year=2024,
+    )
+
+    assert outcome.status == "FAILED"
+    assert outcome.report_ids == ()
+
+    run = db.get(SyncRun, outcome.sync_run_id)
+    assert run.records_fetched == 1
+    assert run.records_accepted == 0
+    assert run.records_rejected == 1
+
+    assert db.scalar(select(FinancialReport.id)) is None
+    assert db.scalar(select(ExtractionJob.id)) is None
+    assert list(storage_dir.iterdir()) == []
+
+    issue = db.scalar(select(DataQualityIssue))
+    assert issue is not None
+    assert issue.issue_code == "PDF_QUALITY_GATE_FAILED"
+    assert "Không tìm thấy báo cáo lưu chuyển tiền tệ." in issue.description
+
+
+def test_inspect_fetched_pdf_uses_company_legal_name(
+    sync_context,
+    monkeypatch,
+):
+    _, company, _, _ = sync_context
+    fetched = make_report()
+    captured = {}
+
+    def fake_inspect_financial_pdf(
+        pdf_path,
+        *,
+        company_markers,
+        period_markers,
+        require_consolidated=True,
+    ):
+        captured["company_markers"] = company_markers
+        captured["period_markers"] = period_markers
+        captured["temp_path"] = Path(pdf_path)
+
+        return PdfQualityResult(
+            accepted=True,
+            extraction_mode="TEXT",
+            page_count=3,
+            native_text_pages=3,
+            ocr_pages=0,
+            readable_pages=3,
+            issues=[],
+            extracted_text="sample text",
+        )
+
+    monkeypatch.setattr(
+        data_sync_service,
+        "inspect_financial_pdf",
+        fake_inspect_financial_pdf,
+    )
+
+    result = data_sync_service._inspect_fetched_pdf(
+        fetched,
+        company,
+    )
+
+    assert result.accepted is True
+    assert captured["company_markers"] == (company.name.strip(),)
+    assert "31/12/2024" in captured["period_markers"]
+    assert not captured["temp_path"].exists()
+def test_inspect_fetched_pdf_includes_quarter_label(sync_context, monkeypatch):
+    _, company, _, _ = sync_context
+    fetched = replace(
+        make_report(),
+        report_type="QUARTERLY",
+        fiscal_quarter=1,
+        period_start=date(2024, 1, 1),
+        period_end=date(2024, 3, 31),
+    )
+    captured = {}
+
+    def fake_inspect_financial_pdf(
+        pdf_path,
+        *,
+        company_markers,
+        period_markers,
+        require_consolidated=True,
+    ):
+        captured["period_markers"] = period_markers
+        return PdfQualityResult(
+            accepted=True,
+            extraction_mode="TEXT",
+            page_count=3,
+            native_text_pages=3,
+            ocr_pages=0,
+            readable_pages=3,
+            issues=[],
+            extracted_text="sample text",
+        )
+
+    monkeypatch.setattr(
+        data_sync_service,
+        "inspect_financial_pdf",
+        fake_inspect_financial_pdf,
+    )
+
+    data_sync_service._inspect_fetched_pdf(fetched, company)
+
+    assert "Quý 1 năm 2024" in captured["period_markers"]
+    assert "Quý I năm 2024" in captured["period_markers"]

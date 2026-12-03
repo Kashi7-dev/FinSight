@@ -51,6 +51,7 @@ class DocumentChunk(Base):
     section_title: Mapped[str | None] = mapped_column(
         String(255), nullable=True
     )
+    source_url: Mapped[str | None] = mapped_column(String(1000))
     content: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

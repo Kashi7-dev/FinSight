@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy import select
@@ -15,6 +16,7 @@ from app.schemas.forecast import ForecastRunSummary
 from app.models.forecast_point import ForecastPoint
 from app.schemas.forecast import ForecastPointResponse
 from app.schemas.comparison import CompanyMetricComparison
+from app.services.forecast_service import approved_observations
 from datetime import date
 
 router = APIRouter(
@@ -36,33 +38,13 @@ def list_shared_companies(
     return list(companies)
 
 @router.get(
-    "/{company_id}",
-    response_model=CompanySummary,
-)
-def get_shared_company(
-    company_id: UUID,
-    db: Session = Depends(get_db),
-) -> CompanySummary:
-    statement = select(CompanyProfile).where(
-        CompanyProfile.id == company_id,
-        CompanyProfile.scope == "SHARED",
-    )
-    company = db.scalar(statement)
-
-    if company is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Shared company not found",
-        )
-
-    return company
-
-@router.get(
     "/{company_id}/reports",
     response_model=list[FinancialReportSummary],
 )
 def list_company_reports(
     company_id: UUID,
+    fiscal_year: int | None = None,
+    report_type: Literal["ANNUAL", "QUARTERLY", "INTERIM"] | None = None,
     db: Session = Depends(get_db),
 ) -> list[FinancialReportSummary]:
     statement = (
@@ -82,6 +64,10 @@ def list_company_reports(
         )
     )
 
+    if fiscal_year is not None:
+        statement = statement.where(FinancialReport.fiscal_year == fiscal_year)
+    if report_type is not None:
+        statement = statement.where(FinancialReport.report_type == report_type)
     reports = db.scalars(statement).all()
     return list(reports)
 
@@ -253,6 +239,9 @@ def compare_company_metric(
         )
     )
 
+    industries = {(company.industry or "").strip().casefold() for company in companies}
+    if len(industries) != 1 or "" in industries:
+        raise HTTPException(422, "Comparison requires companies in the same recorded industry")
     rows = db.execute(results_statement).all()
 
     latest_result_by_company: dict[UUID, CompanyMetricComparison] = {}
@@ -270,6 +259,26 @@ def compare_company_metric(
                 result_status=result.result_status,
             )
 
+    if metric_code in {"NET_REVENUE", "CONSOLIDATED_NET_INCOME", "OPERATING_CASH_FLOW"}:
+        # Compare a single frequency across the selected companies.
+        for frequency in ("ANNUAL", "QUARTERLY"):
+            observations = {
+                company.id: point
+                for company in companies
+                for point in approved_observations(db, company.id, frequency, metric_code).values()
+                if point.period_end == period_end
+            }
+            if observations:
+                latest_result_by_company = {
+                    company.id: CompanyMetricComparison(
+                        company_id=company.id, company_name=company.name, ticker_symbol=company.ticker_symbol,
+                        metric_code=metric_code, period_end=period_end, value=observations[company.id].value,
+                        unit=observations[company.id].unit, result_status="APPROVED",
+                    )
+                    for company in companies if company.id in observations
+                }
+                break
+
     return [
         latest_result_by_company.get(company.id)
         or CompanyMetricComparison(
@@ -284,3 +293,25 @@ def compare_company_metric(
         )
         for company in companies
     ]
+
+@router.get(
+    "/{company_id}",
+    response_model=CompanySummary,
+)
+def get_shared_company(
+    company_id: UUID,
+    db: Session = Depends(get_db),
+) -> CompanySummary:
+    statement = select(CompanyProfile).where(
+        CompanyProfile.id == company_id,
+        CompanyProfile.scope == "SHARED",
+    )
+    company = db.scalar(statement)
+
+    if company is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Shared company not found",
+        )
+
+    return company

@@ -3,6 +3,21 @@ import unicodedata
 
 
 _LABEL_TO_CODE = {
+    "hang ton kho": "INVENTORY",
+    "inventory": "INVENTORY",
+    "gia von hang ban": "COST_OF_GOODS_SOLD",
+    "cost of goods sold": "COST_OF_GOODS_SOLD",
+    "loi nhuan thuan tu hoat dong kinh doanh": "OPERATING_INCOME",
+    "operating income": "OPERATING_INCOME",
+    "chi phi lai vay": "INTEREST_EXPENSE",
+    "interest expense": "INTEREST_EXPENSE",
+    "tong loi nhuan ke toan truoc thue": "PROFIT_BEFORE_TAX",
+    "profit before tax": "PROFIT_BEFORE_TAX",
+    "luu chuyen tien thuan tu hoat dong kinh doanh": "OPERATING_CASH_FLOW",
+    "net cash flows from operating activities": "OPERATING_CASH_FLOW",
+    "tien chi de mua sam xay dung tscd va cac tai san dai han khac": "CAPITAL_EXPENDITURE",
+    "capital expenditure": "CAPITAL_EXPENDITURE",
+
     # Balance sheet
     "tai san ngan han": "CURRENT_ASSETS",
     "tai san luu dong": "CURRENT_ASSETS",
@@ -53,7 +68,6 @@ _LABEL_TO_CODE = {
 
 def _normalize_label(label: str) -> str:
     label = label.strip().casefold()
-    label = label.strip().casefold()
     label = label.replace("đ", "d")
 
     # Bỏ tiền tố đánh mục như "A." và phần giải thích trong ngoặc.
@@ -76,3 +90,18 @@ def normalize_financial_item_code(raw_label: str) -> str | None:
     """Trả mã chuẩn khi nhãn khớp chính xác với một bí danh đã biết."""
 
     return _LABEL_TO_CODE.get(_normalize_label(raw_label))
+
+
+def resolve_approved_item_code(
+    normalized_code: str | None, raw_label: str, statement_type: str, item_code: str | None,
+) -> str | None:
+    """Recognize the legacy abbreviated total only with the matching form and row."""
+    if normalized_code:
+        return normalized_code
+    if (
+        statement_type == "INCOME_STATEMENT"
+        and (item_code or "").strip() == "60"
+        and _normalize_label(raw_label) == "loi nhuan sau thue tndn"
+    ):
+        return "CONSOLIDATED_NET_INCOME"
+    return None

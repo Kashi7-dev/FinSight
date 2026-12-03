@@ -76,6 +76,8 @@ class FinancialReport(Base):
         Date, nullable=True
     )
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    presentation_unit: Mapped[str | None] = mapped_column(String(30))
+    audit_status: Mapped[str | None] = mapped_column(String(20))
 
     original_filename: Mapped[str | None] = mapped_column(
         String(255), nullable=True
@@ -95,3 +97,7 @@ class FinancialReport(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+    @property
+    def has_pdf(self) -> bool:
+        return bool(self.storage_key)
