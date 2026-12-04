@@ -28,6 +28,10 @@ class GeminiExtractionError(RuntimeError):
         self.retry_after = retry_after
 
 
+class GeminiExtractionFormatError(GeminiExtractionError):
+    """Gemini returned output that could not be parsed or validated."""
+
+
 def _gemini_api_error(code: int, detail: str = "") -> GeminiExtractionError:
     if code == 429:
         message = "Gemini đang giới hạn lượt gọi hoặc hạn mức sử dụng. Hãy kiểm tra Rate Limits trong Google AI Studio."
@@ -267,7 +271,7 @@ missing-value rules and add a warning.
     try:
         result = FinancialExtractionResult.model_validate_json(response.output_text)
     except ValidationError:
-        raise GeminiExtractionError("Gemini trả về dữ liệu trích xuất sai định dạng.") from None
+        raise GeminiExtractionFormatError("Gemini trả về dữ liệu trích xuất sai định dạng.") from None
 
     if any(
         item.source_page not in selected_pages

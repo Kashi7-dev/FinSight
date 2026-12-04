@@ -181,7 +181,8 @@ def test_processor_assigns_normalized_code_before_saving(processor_db):
         assert item.review_status == "PENDING_REVIEW"
         assert job.status == "REVIEW_REQUIRED"
 
-def test_processor_extracts_statement_groups_and_merges_results(processor_db, monkeypatch):
+@pytest.mark.parametrize("failure", [None, "unavailable", "invalid-format"])
+def test_processor_extracts_statement_groups_and_merges_results(processor_db, monkeypatch, failure):
     TestSession, report_id = processor_db
     statement_pages = {
         "BALANCE_SHEET": [7],
@@ -194,6 +195,8 @@ def test_processor_extracts_statement_groups_and_merges_results(processor_db, mo
         lambda pages: statement_pages,
     )
     calls = []
+    delays = []
+    monkeypatch.setattr(report_processor, "sleep", delays.append)
     labels = {
         "BALANCE_SHEET": ("Tài sản ngắn hạn", "100", 7),
         "INCOME_STATEMENT": ("Doanh thu thuần", "10", 8),
@@ -202,6 +205,10 @@ def test_processor_extracts_statement_groups_and_merges_results(processor_db, mo
 
     def fake_extract(pdf_path, source_pages, *, expected_statement_type=None):
         calls.append((expected_statement_type, tuple(source_pages)))
+        if failure == "unavailable" and expected_statement_type == "CASH_FLOW" and len(calls) == 3:
+            raise report_processor.GeminiExtractionError("Unavailable", status_code=503)
+        if failure == "invalid-format" and len(calls) == 1:
+            raise report_processor.GeminiExtractionFormatError("Invalid JSON")
         label, code, page_number = labels[expected_statement_type]
         candidate = FinancialItemCandidate(
             statement_type=expected_statement_type,
@@ -233,11 +240,17 @@ def test_processor_extracts_statement_groups_and_merges_results(processor_db, mo
         assert {item.statement_type for item in items} == set(statement_pages)
         assert len(items) == 3
         assert job is not None and job.status == "REVIEW_REQUIRED"
-    assert set(calls) == {
+    expected_calls = [
         ("BALANCE_SHEET", (7,)),
         ("INCOME_STATEMENT", (8,)),
         ("CASH_FLOW", (9,)),
-    }
+    ]
+    if failure == "unavailable":
+        expected_calls.append(("CASH_FLOW", (9,)))
+    elif failure == "invalid-format":
+        expected_calls.insert(0, ("BALANCE_SHEET", (7,)))
+    assert calls == expected_calls
+    assert delays == ([30] if failure else [])
 
 
 def test_statement_group_extraction_stops_after_provider_rate_limit(monkeypatch, tmp_path):
@@ -256,6 +269,7 @@ def test_statement_group_extraction_stops_after_provider_rate_limit(monkeypatch,
 @pytest.mark.parametrize("status", [429, 503, None])
 def test_processor_falls_back_to_local_items_after_gemini_error(processor_db, monkeypatch, status):
     factory, report_id = processor_db
+    monkeypatch.setattr(report_processor, "sleep", lambda seconds: None)
     candidate = FinancialItemCandidate(
         statement_type="BALANCE_SHEET", period_end=date(2024, 12, 31),
         item_code="100", normalized_code="CURRENT_ASSETS", raw_label="Local total", raw_value_text="1.000",

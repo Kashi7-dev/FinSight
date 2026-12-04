@@ -2,7 +2,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from uuid import UUID
 
 from sqlalchemy import delete, select
@@ -16,6 +16,7 @@ from app.models.statement_item import StatementItem
 from app.schemas.llm_extraction import FinancialExtractionResult
 from app.services.llm_extraction_service import (
     GeminiExtractionError,
+    GeminiExtractionFormatError,
     extract_financial_items_from_pdf,
 )
 from app.services.local_statement_extraction import extract_local_statement_items
@@ -102,16 +103,30 @@ def _extract_statement_groups(
     pdf_path: Path,
     statement_pages: dict[str, list[int]],
 ) -> FinancialExtractionResult:
-    """Send one statement at a time so a rate limit stops further requests."""
-    results = [
-        extract_financial_items_from_pdf(
-            pdf_path,
-            pages,
-            expected_statement_type=statement_type,
-        )
-        for statement_type, pages in statement_pages.items()
-        if pages
-    ]
+    """Retry a transient extraction failure once for the affected statement."""
+    results = []
+    for statement_type, pages in statement_pages.items():
+        if not pages:
+            continue
+
+        try:
+            result = extract_financial_items_from_pdf(
+                pdf_path, pages, expected_statement_type=statement_type
+            )
+        except GeminiExtractionError as exc:
+            if exc.status_code != 503 and not isinstance(exc, GeminiExtractionFormatError):
+                raise
+
+            delay = max(30, exc.retry_after or 0)
+            logger.warning(
+                "Retrying Gemini extraction: statement=%s, pages=%s, delay=%ss, reason=%s",
+                statement_type, pages, delay, exc,
+            )
+            sleep(delay)
+            result = extract_financial_items_from_pdf(
+                pdf_path, pages, expected_statement_type=statement_type
+            )
+        results.append(result)
 
     return FinancialExtractionResult(
         items=[item for result in results for item in result.items],
